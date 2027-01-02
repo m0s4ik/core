@@ -15,6 +15,7 @@ from zwave_js_server.model.value import (
     get_value_id_str,
 )
 
+from homeassistant.const import Platform
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -77,6 +78,21 @@ class ZwaveDiscoveryInfo(PlatformZwaveDiscoveryInfo):
     platform_data_template: BaseDiscoverySchemaDataTemplate | None = None
 
 
+@dataclass(kw_only=True)
+class ZWaveNodeDiscoveryInfo:
+    """Info discovered from a Z-Wave node to create a node entity."""
+
+    # node for which the entity is created
+    node: ZwaveNode
+    # the home assistant platform for which an entity should be created
+    platform: Platform
+    entity_class: type[ZWaveNodeBaseEntity]
+    # the unique ID of the entity
+    unique_id: str
+    # the entity description to use
+    entity_description: EntityDescription | None = None
+
+
 class ZWaveBaseEntity(Entity):
     """Generic Entity Class for a Z-Wave Device."""
 
@@ -110,7 +126,12 @@ class ZWaveBaseEntity(Entity):
         # are created on demand via the device_info property for values that the
         # device config assigns to a labeled endpoint or a non-main endpoint group.
         self._endpoint_device: Endpoint | EndpointGroup | None = info.endpoint_device
-        if self.entity_description.translation_key is None:
+        # A translated name can't get an endpoint suffix, so a description with a
+        # translation key keeps its English name for the entities that need one.
+        description = self.entity_description
+        if description.translation_key is None or (
+            description.name is not Undefined and self._endpoint_suffix()
+        ):
             self._attr_name = self._generate_name()
         self._attr_unique_id = get_unique_id(driver, primary_value.value_id)
         self._attr_assumed_state = self.info.assumed_state
@@ -267,6 +288,10 @@ class ZWaveBaseEntity(Entity):
 
     def _add_endpoint_suffix(self, name: str) -> str:
         """Add an endpoint suffix to the name if a sibling endpoint has the value."""
+        return f"{name} {self._endpoint_suffix()}".strip()
+
+    def _endpoint_suffix(self) -> str:
+        """Return the endpoint suffix if a sibling endpoint has the value."""
         primary_value = self.info.primary_value
         # Disambiguate entities that would otherwise share a name because an equivalent
         # value exists on another endpoint of the same device. On the node device a lower
@@ -277,31 +302,31 @@ class ZWaveBaseEntity(Entity):
         # clean name from that device.
         endpoint = primary_value.endpoint
         endpoint_device = self._endpoint_device
-        if endpoint:
-            if endpoint_device is None:
-                sibling_endpoints: Iterable[int] = range(endpoint)
-            elif isinstance(endpoint_device, EndpointGroup):
-                sibling_endpoints = [
-                    group_endpoint.index
-                    for group_endpoint in endpoint_device.endpoints
-                    if group_endpoint.index != endpoint
-                ]
-            else:
-                sibling_endpoints = ()
-            if any(
-                get_value_id_str(
-                    self.info.node,
-                    primary_value.command_class,
-                    primary_value.property_,
-                    endpoint=sibling_endpoint,
-                    property_key=primary_value.property_key,
-                )
-                in self.info.node.values
-                for sibling_endpoint in sibling_endpoints
-            ):
-                name = f"{name} {self._endpoint_name_suffix(endpoint)}".strip()
-
-        return name.strip()
+        if not endpoint:
+            return ""
+        if endpoint_device is None:
+            sibling_endpoints: Iterable[int] = range(endpoint)
+        elif isinstance(endpoint_device, EndpointGroup):
+            sibling_endpoints = [
+                group_endpoint.index
+                for group_endpoint in endpoint_device.endpoints
+                if group_endpoint.index != endpoint
+            ]
+        else:
+            sibling_endpoints = ()
+        if any(
+            get_value_id_str(
+                self.info.node,
+                primary_value.command_class,
+                primary_value.property_,
+                endpoint=sibling_endpoint,
+                property_key=primary_value.property_key,
+            )
+            in self.info.node.values
+            for sibling_endpoint in sibling_endpoints
+        ):
+            return self._endpoint_name_suffix(endpoint)
+        return ""
 
     def _endpoint_name_suffix(self, endpoint: int) -> str:
         """Return a suffix distinguishing an endpoint from its siblings on a device.
@@ -514,6 +539,7 @@ class ZWaveNodeBaseEntity(Entity):
 
     Used for entities that exist for the whole node rather than a specific
     Z-Wave Value (e.g. firmware update, ping button, node status sensor).
+    The entities are created from node discovery.
     """
 
     _attr_has_entity_name = True
@@ -524,12 +550,22 @@ class ZWaveNodeBaseEntity(Entity):
     # may disappear during reinterview.
     _remove_on_reinterview = False
 
-    def __init__(self, driver: Driver, node: ZwaveNode) -> None:
+    def __init__(
+        self,
+        config_entry: ZwaveJSConfigEntry,
+        driver: Driver,
+        info: ZWaveNodeDiscoveryInfo,
+    ) -> None:
         """Initialize a Z-Wave node-level entity."""
+        self.config_entry = config_entry
         self.driver = driver
-        self.node = node
+        self.info = info
+        self.node = node = info.node
 
         self._base_unique_id = get_valueless_base_unique_id(driver, node)
+        self._attr_unique_id = info.unique_id
+        if info.entity_description is not None:
+            self.entity_description = info.entity_description
         # device may not be precreated in main handler yet
         self._attr_device_info = get_device_info(driver, node)
 

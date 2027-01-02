@@ -293,6 +293,7 @@ def _async_report_usage(
         {
             "stats": {
                 "input_tokens": usage.input_tokens,
+                "cached_input_tokens": usage.input_tokens_details.cached_tokens,
                 "output_tokens": usage.output_tokens,
             }
         }
